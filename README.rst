@@ -1,565 +1,93 @@
-.. _peripheral_uart:
+# nRF54L15 dual-core firmware
 
-Bluetooth: Peripheral UART
-##########################
+Dual-core firmware for the Nordic nRF54L15. The application is a remote control that uses a custom LIN protocol, with a Bluetooth Low Energy link and five addressable RGB LEDs.
 
-.. contents::
-   :local:
-   :depth: 2
+The nRF54L15 has two cores and the firmware uses both. The Cortex-M33 application core runs Bluetooth, LIN, and the buttons. The RISC-V coprocessor, Nordic's FLPR, bit-bangs the RGB LED chain.
 
-The Peripheral UART sample demonstrates how to use the :ref:`nus_service_readme`.
-It uses the NUS service to send data back and forth between a UART connection and a Bluetooth® LE connection, emulating a serial port over Bluetooth LE.
+## Why two cores
 
-Requirements
-************
+A WS2812 chain needs a one-wire signal with pulse widths well under a microsecond. On the M33 that means bit-banging with interrupts locked, and locked interrupts disturb the radio timing MPSL depends on. One core cannot do both the LEDs and Bluetooth. The FLPR keeps the LED timing in a tight busy loop while the M33 stays free for the radio and the rest of the application.
 
-The sample supports the following development kits:
+## How the cores divide the work
 
-.. table-from-sample-yaml::
+The application core (`cpuapp`, Cortex-M33) runs Bluetooth, the LIN bus, and the buttons. Bluetooth is a peripheral with the Nordic UART Service, Just Works pairing, and bonding kept across reboots in settings storage. The LIN responder detects the break on the RX line through a GPIO, while the async UART reads the frame bytes. Five active-low buttons on Port 2 are polled every 10 ms behind an integrator debounce, since Port 2 has no GPIOTE and polling is the only route. The core also starts the FLPR and talks to it over IPC.
 
-.. include:: /includes/tfm.txt
+The coprocessor (`cpuflpr`, RISC-V FLPR) does the one timing-critical job. It bit-bangs the WS2812 chain with direct register writes and inline RISC-V delay loops tuned to the 0 and 1 pulse widths, and takes its LED commands from the M33 over the same IPC link.
 
-.. note::
-   * The boards ``nrf52dk/nrf52810``, ``nrf52840dk/nrf52811``, and ``nrf52833dk/nrf52820`` only support the `Minimal sample variant`_.
-   * When used with :zephyr:board:`thingy53`, the sample supports the MCUboot bootloader with serial recovery and SMP DFU over Bluetooth.
-     Thingy:53 has no built-in SEGGER chip, so the UART 0 peripheral is not gated to a USB CDC virtual serial port.
-   * When used with :zephyr:board:`nrf5340dk`, the sample might support the MCUboot bootloader with serial recovery of the networking core image.
+## Building and launching the FLPR
 
-The sample also requires using a compatible application for `Testing`_.
-You can use the `Bluetooth Low Energy app`_ for desktop or the `nRF Connect for Mobile`_ (or other similar applications, such as `nRF Blinky`_ or `nRF Toolbox`_).
-Using mobile applications for testing requires a smartphone or tablet.
+Both cores build in one sysbuild pass. Sysbuild builds the FLPR image first for the `cpuflpr` target, then builds the application and embeds the FLPR binary inside it. `scripts/bin_to_header.py` turns the FLPR `zephyr.bin` into a C array in `flpr_firmware.h`, and the application compiles that in. The build produces a single image, around 27 KB of it the FLPR. One image means one thing to sign and one update for both cores.
 
-You can also test the application with the :ref:`central_uart` sample.
-See the documentation for that sample for detailed instructions.
+The application starts the FLPR from `main()`. `CONFIG_NORDIC_VPR_LAUNCHER` is off, so Nordic's automatic launcher never runs. In its place `flpr_start()` in `src/flpr/flpr.c` powers up the FLPR SRAM window, copies the embedded image to `0x20028000`, sets the VPR program counter there, and releases the core. Starting it from `main()` lets the M33 control when the FLPR runs. Here it comes up first, before IPC, so its endpoint is ready when the link bonds.
 
-.. note::
-   |thingy53_sample_note|
+This setup follows [`vidarbe/ncs_hello_world_with_flpr`](https://github.com/vidarbe/ncs_hello_world_with_flpr), its `prj.conf` in particular. That sample runs the application core and the FLPR together under sysbuild without the `nordic-flpr` snippet: launcher off, FLPR image embedded, started from the application. The snippet fits the other layout, where the FLPR is the main image and a small launcher runs on the application core. For a full application that runs on the M33 with the FLPR as a helper, the snippet does not fit, and embedding the image is cleaner.
 
-   The sample also enables an additional :ref:`USB CDC ACM class serial port <thingy53_app_usb>` that is used instead of UART 0.
-   Because of that, it uses a separate USB Vendor and Product ID.
+## Talking between the cores
 
-Overview
-********
+The cores talk over Zephyr's IPC service on the icmsg backend. The transport is a shared SRAM region split into two one-way channels, with a pair of VEVIF mailboxes for signalling. Messages are a fixed 64-bit word defined in `comm.h`, the same header on both sides. The link runs both ways: the M33 sends LED commands and the FLPR can answer.
 
-When connected, the sample forwards any data received on the RX pin of the UART 0 peripheral to the Bluetooth LE unit.
-On Nordic Semiconductor's development kits, the UART 0 peripheral is typically gated through the SEGGER chip to a USB CDC virtual serial port.
+## Memory layout
 
-Any data sent from the Bluetooth LE unit is sent out of the UART 0 peripheral's TX pin.
+The 256 KB of SRAM splits between the two cores. The application uses the bottom 160 KB, from `0x20000000`. The FLPR uses the 96 KB above it, from `0x20028000`, which is where the image is copied and where it runs. Two small reserved windows inside the application's range, at `0x20018000` and `0x20020000`, are the IPC channels. The board overlay sets this split directly, since the FLPR launcher that would otherwise provide it is off.
 
-.. note::
-   Thingy:53 uses the second instance of USB CDC ACM class instead of UART 0, because it has no built-in SEGGER chip that could be used to gate UART 0.
+## Build and flash
 
-.. _peripheral_uart_debug:
+Built against nRF Connect SDK v3.3.1 (Zephyr 4.3.99) for a custom out-of-tree board, `an54lvp15`. The board definition is outside this repository, and `BOARD_ROOT` points at the workspace that contains it.
 
-Debugging
-=========
+One command builds both cores:
 
-In this sample, the UART console is used to send and read data over the NUS service.
-Debug messages are not displayed in this UART console.
-Instead, they are printed by the RTT logger.
+```sh
+west build -b an54lvp15/nrf54l15/cpuapp -p --sysbuild -- -DBOARD_ROOT=<workspace>
+```
 
-If you want to view the debug messages, follow the procedure in :ref:`testing_rtt_connect`.
+No `nordic-flpr` snippet on the line, and no separate FLPR build. `west flash` writes the single image. In nRF Connect for VS Code the same is one build configuration with the `cpuapp` target and sysbuild turned on.
 
-.. note::
-   On the Thingy:53, debug logs are provided over the :ref:`USB CDC ACM class serial port <thingy53_app_usb>` instead of :ref:`RTT or other logging backends <ug_logging_backends>`.
+## Repository layout
 
-For more information about debugging in the |NCS|, see :ref:`debugging`.
+```
+.
+├── CMakeLists.txt        application core build, embeds the FLPR image
+├── Kconfig
+├── Kconfig.sysbuild
+├── prj.conf              application core config, VPR launcher off
+├── sysbuild.cmake        adds the FLPR as a sysbuild image
+├── sysbuild.conf
+├── VERSION
+├── boards
+│   ├── an54lvp15_nrf54l15_cpuapp.overlay   SRAM split, FLPR region, IPC, buttons
+│   └── an54lvp15_nrf54l15_cpuflpr.overlay
+├── scripts
+│   └── bin_to_header.py  FLPR zephyr.bin into a C array
+├── src                   application core
+│   ├── main.c            starts the FLPR, then Bluetooth, LIN, buttons
+│   ├── ble/              Bluetooth peripheral and NUS
+│   ├── btn/              button polling and debounce
+│   ├── lin/              LIN responder
+│   ├── rgb/              LED command side on the M33
+│   ├── comm/             shared message definitions
+│   ├── ipc/              IPC setup
+│   └── flpr/             starts and stops the coprocessor
+└── flpr                  coprocessor image, RISC-V
+    ├── CMakeLists.txt
+    ├── prj.conf
+    ├── boards
+    │   └── an54lvp15_nrf54l15_cpuflpr.overlay
+    └── src
+        ├── main.c        WS2812 bit-bang
+        ├── comm/
+        └── ipc/
+```
 
-FEM support
-***********
+## Status
 
-.. include:: /includes/sample_fem_support.txt
+Running today: the sysbuild build for the custom board, the FLPR embedded and launched from the application, Bluetooth with NUS and persistent bonding, the LIN responder, button input, and the RGB chain driven by the FLPR over IPC. The FLPR image is about 27 KB and uses roughly 40 KB of its 96 KB window.
 
-.. _peripheral_uart_minimal_ext:
+Next is MCUboot and firmware update over Bluetooth. The single-image layout is already set up for it.
 
-Minimal sample variant
-======================
+## Credit
 
-You can build the sample with a minimum configuration as a demonstration of how to reduce code size and RAM usage.
-This variant is available for resource-constrained boards.
+Forked from Nordic's `peripheral_uart` Bluetooth sample. The FLPR build and launch follow [`vidarbe/ncs_hello_world_with_flpr`](https://github.com/vidarbe/ncs_hello_world_with_flpr).
 
-See :ref:`peripheral_uart_sample_activating_variants` for details.
+## Licence
 
-.. _peripheral_uart_cdc_acm_ext:
-
-USB CDC ACM extension
-=====================
-
-For the boards with the USB device peripheral, you can build the sample with support for the USB CDC ACM class serial port instead of the physical UART.
-This build uses the sample-specific UART async adapter module that acts as a bridge between USB CDC ACM and Zephyr's UART asynchronous API used by the sample.
-See :ref:`peripheral_uart_sample_activating_variants` for details about how to build the sample with this extension using the :file:`prj_cdc.conf` file.
-
-Async adapter experimental module
----------------------------------
-
-The default sample configuration uses the UART async API.
-The sample uses the :ref:`lib_uart_async_adapter` library to communicate with the USB CDC ACM driver.
-This is needed because the USB CDC ACM implementation provides only the interrupt interface.
-
-To use the library, set the :kconfig:option:`CONFIG_UART_ASYNC_ADAPTER` Kconfig option to ``y``.
-
-MCUboot with serial recovery of the networking core image
-=========================================================
-
-For the ``nrf5340dk/nrf5340/cpuapp``, it is possible to enable serial recovery of the network core while multi-image update is not enabled in the MCUboot.
-See :ref:`peripheral_uart_sample_activating_variants` for details on how to build the sample with this feature using the :file:`nrf5340dk_app_sr_net.conf` and :file:`nrf5340dk_mcuboot_sr_net.conf` files.
-
-User interface
-**************
-
-The user interface of the sample depends on the hardware platform you are using.
-
-.. tabs::
-
-   .. group-tab:: nRF21, nRF52 and nRF53 DKs
-
-      LED 1:
-         Blinks, toggling on/off every second, when the main loop is running and the device is advertising.
-
-      LED 2:
-         Lit when connected.
-
-      Button 1:
-         Confirm the passkey value that is printed in the debug logs to pair/bond with the other device.
-
-      Button 2:
-         Reject the passkey value that is printed in the debug logs to prevent pairing/bonding with the other device.
-
-   .. group-tab:: nRF54 DKs
-
-      LED 0:
-         Blinks, toggling on/off every second, when the main loop is running and the device is advertising.
-
-      LED 1:
-         Lit when connected.
-
-      Button 0:
-         Confirm the passkey value that is printed in the debug logs to pair/bond with the other device.
-
-      Button 1:
-         Reject the passkey value that is printed in the debug logs to prevent pairing/bonding with the other device.
-
-   .. group-tab:: Thingy:53
-
-      RGB LED:
-         The RGB LED channels are used independently to display the following information:
-
-         * Red channel blinks with a period of two seconds, duty cycle 50%, when the main loop is running (device is advertising).
-         * Green channel displays if device is connected.
-
-      Button:
-         Confirm the passkey value that is printed in the debug logs to pair/bond with the other device.
-         Thingy:53 has only one button, therefore the passkey value cannot be rejected by pressing a button.
-
-Configuration
-*************
-
-|config|
-
-.. _peripheral_uart_configuration_options:
-
-Configuration options
-=====================
-
-The following sample-specific Kconfig options are used in this sample (located in :file:`samples/bluetooth/peripheral_uart/Kconfig`) :
-
-.. options-from-kconfig::
-   :show-type:
-
-Building and running
-********************
-
-.. |sample path| replace:: :file:`samples/bluetooth/peripheral_uart`
-
-.. include:: /includes/build_and_run_ns.txt
-
-.. |sample_or_app| replace:: sample
-.. |ipc_radio_dir| replace:: :file:`sysbuild/ipc_radio`
-
-.. include:: /includes/ipc_radio_conf.txt
-
-Experimental nRF54H20 SoC radio core only build
-===============================================
-
-The sample can also be built in a configuration that allows it to run on the nRF54H20 SoC radio core only.
-To build the sample with this configuration, use the following command:
-
-.. code-block:: console
-
-   west build -b nrf54h20dk/nrf54h20/cpurad
-
-Experimental Bluetooth Low Energy Remote Procedure Call interface
-=================================================================
-
-To build the sample with a :ref:`ble_rpc` interface, use the following command:
-
-.. code-block:: console
-
-   west build samples/bluetooth/peripheral_uart -b board_name --sysbuild -S nordic-bt-rpc -- -DFILE_SUFFIX=bt_rpc
-
-.. _peripheral_uart_sample_activating_variants:
-
-Activating sample extensions
-============================
-
-To activate the optional extensions supported by this sample, set :makevar:`EXTRA_CONF_FILE` using the respective :ref:`CMake option <cmake_options>` in the following manner:
-
-* For the minimal build variant, set it to :file:`prj_minimal.conf`.
-* For the USB CDC ACM extension, set it to :file:`prj_cdc.conf`.
-  Additionally, you need to set :makevar:`DTC_OVERLAY_FILE` to the :file:`usb.overlay` file.
-* For the MCUboot with serial recovery of the networking core image feature, set it to :file:`nrf5340dk_app_sr_net.conf`.
-  You also need to set the :makevar:`mcuboot_EXTRA_CONF_FILE` variant to the :file:`nrf5340dk_mcuboot_sr_net.conf` file.
-
-For more information about configuration files in the |NCS|, see :ref:`app_build_system`.
-
-.. _peripheral_uart_testing:
-
-Testing
-=======
-
-After programming the sample to your development kit, complete the following steps to test the basic functionality:
-
-.. tabs::
-
-   .. group-tab:: nRF21, nRF52 and nRF53 DKs
-
-      1. Connect the device to the computer to access UART 0.
-         If you use a development kit, UART 0 is forwarded as a serial port.
-         |serial_port_number_list|
-         If you use Thingy:53, you must attach the debug board and connect an external USB to UART converter to it.
-      #. |connect_terminal|
-      #. Reset the kit.
-      #. Observe that **LED 1** is blinking and the device is advertising under the default name **Nordic_UART_Service**.
-         You can configure this name using the :kconfig:option:`CONFIG_BT_DEVICE_NAME` Kconfig option.
-      #. Observe that the text "Starting Nordic UART service sample" is printed on the COM listener running on the computer.
-
-   .. group-tab:: nRF54 DKs
-
-      .. note::
-          |nrf54_buttons_leds_numbering|
-
-      1. Connect the device to the computer to access UART 0.
-         If you use a development kit, UART 0 is forwarded as a serial port.
-         |serial_port_number_list|
-         If you use Thingy:53, you must attach the debug board and connect an external USB to UART converter.
-      #. |connect_terminal|
-      #. Reset the kit.
-      #. Observe that **LED 0** is blinking and the device is advertising under the default name **Nordic_UART_Service**.
-         You can configure this name using the :kconfig:option:`CONFIG_BT_DEVICE_NAME` Kconfig option.
-      #. Observe that the text "Starting Nordic UART service sample" is printed on the COM listener running on the computer.
-
-.. _peripheral_uart_testing_mobile:
-
-Testing with nRF Connect for Mobile
------------------------------------
-
-You can test the sample pairing with a mobile device.
-For this purpose, use `nRF Connect for Mobile`_ (or other similar applications, such as `nRF Blinky`_ or `nRF Toolbox`_).
-
-To perform the test, complete the following steps:
-
-.. tabs::
-
-   .. group-tab:: nRF21, nRF52 and nRF53 DKs
-
-      .. tabs::
-
-         .. group-tab:: Android
-
-            1. Connect the device to the computer to access UART 0.
-               If you use a development kit, UART 0 is forwarded as a serial port.
-               |serial_port_number_list|
-               If you use Thingy:53, you must attach the debug board and connect an external USB to UART converter.
-            #. |connect_terminal|
-            #. Optionally, you can display debug messages.
-               See :ref:`peripheral_uart_debug` for details.
-            #. Install and start the `nRF Connect for Mobile`_ application on your Android device.
-            #. If the application does not automatically start scanning, tap the Play icon in the upper right corner.
-            #. Connect to the device using nRF Connect for Mobile.
-
-               Observe that **LED 2** is lit.
-            #. Optionally, pair or bond with the device with MITM protection.
-               This requires using the passkey value displayed in debug messages.
-
-               See :ref:`peripheral_uart_configuration_options` for details on how to enable the MITM protection.
-
-               See :ref:`peripheral_uart_debug` for details on how to access debug messages containing passkey.
-
-               To confirm pairing or bonding, press **Button 1** on the device and accept the passkey value on the smartphone.
-            #. In the application, observe that the services are shown in the connected device.
-            #. Select **Nordic UART Service** and tap the up arrow button for the **UART RX characteristic**.
-               A pop-up window with a text input field appears.
-               You can write to the UART RX and get the text displayed on the COM listener.
-
-               .. figure:: /images/bt_peripheral_uart_rx_button_android.png
-                  :scale: 50 %
-                  :alt: Screenshot of Android nRF Connect, showing UART RX characteristic up arrow button
-            #. Type "0123456789" and tap :guilabel:`SEND`.
-
-               Verify that the text "0123456789" is displayed on the COM listener.
-
-               .. figure:: /images/bt_peripheral_uart_rx_popup_android.png
-                  :scale: 50 %
-                  :alt: Screenshot of Android nRF Connect, showing UART RX characteristic write value popup window
-            #. To send data from the device to your phone or tablet, in the terminal emulator connected to the sample, enter any text, for example, "Hello", and press Enter to see it on the COM listener.
-
-               The text is sent through the development kit to your mobile device over a Bluetooth LE link.
-               It appears in the **Value** field of **UART TX characteristic**.
-
-               If the text does not appear, check if notifications are enabled for this characteristic.
-               You can toggle the notification settings with a button in the upper right corner of **UART TX Characteristic**.
-
-               .. figure:: /images/bt_peripheral_uart_tx_android.png
-                  :scale: 50 %
-                  :alt: Screenshot of Android nRF Connect, showing UART TX characteristic with notification toggle and received text
-            #. On your Android device, tap the three-dot menu next to **Disconnect** and select **Show log**.
-
-               The device displays the text in the nRF Connect for Mobile log.
-            #. Disconnect the device in nRF Connect for Mobile.
-
-               Observe that **LED 2** turns off.
-
-         .. group-tab:: iOS
-
-            1. Connect the device to the computer to access UART 0.
-               If you use a development kit, UART 0 is forwarded as a serial port.
-               |serial_port_number_list|
-               If you use Thingy:53, you must attach the debug board and connect an external USB to UART converter.
-            #. |connect_terminal|
-            #. Optionally, you can display debug messages.
-               See :ref:`peripheral_uart_debug` for details.
-            #. Install and start the `nRF Connect for Mobile`_ application on your iOS device.
-            #. If the application does not automatically start scanning, tap the Play icon in the upper right corner.
-            #. Connect to the device using nRF Connect for Mobile.
-
-               Observe that **LED 2** is lit.
-            #. Optionally, pair or bond with the device with MITM protection.
-               This requires using the passkey value displayed in debug messages.
-
-               See :ref:`peripheral_uart_configuration_options` for details on how to enable the MITM protection.
-
-               See :ref:`peripheral_uart_debug` for details on how to access debug messages containing passkey.
-
-               To confirm pairing or bonding, press **Button 1** on the device and accept the passkey value on the smartphone.
-            #. In the application, change to **Client** tab and observe that the services are shown in the connected device.
-            #. In **Nordic UART Service**, tap the up arrow button for the **UART RX characteristic**.
-               A **Write Value** pop-up window with a text input field appears.
-               You can write to the UART RX and get the text displayed on the COM listener.
-
-               .. figure:: /images/bt_peripheral_uart_rx_button_ios.png
-                  :scale: 50 %
-                  :alt: Screenshot of iOS nRF Connect, showing UART RX characteristic up arrow button
-            #. Type "0123456789", select "UTF8" input type and tap :guilabel:`Write`.
-
-               Verify that the text "0123456789" is displayed on the COM listener.
-
-               .. figure:: /images/bt_peripheral_uart_rx_popup_ios.png
-                  :scale: 50 %
-                  :alt: Screenshot of iOS nRF Connect, showing UART RX characteristic write value popup window
-            #. To send data from the device to your phone or tablet, in the terminal emulator connected to the sample, enter any text, for example, "Hello", and press Enter to see it on the COM listener.
-
-               The text is sent through the development kit to your mobile device over a Bluetooth LE link.
-               It appears in the **Value** field of **UART TX characteristic**.
-
-               If the text does not appear, check if notifications are enabled for this characteristic.
-               You can toggle the notification settings with a button in the lower right corner of **UART TX Characteristic**.
-
-               .. figure:: /images/bt_peripheral_uart_tx_ios.png
-                  :scale: 50 %
-                  :alt: Screenshot of iOS nRF Connect, showing UART TX characteristic with notification toggle and received text
-            #. On your iOS device, select the **Log** tab.
-
-               The device displays the text in the nRF Connect for Mobile log.
-            #. Disconnect the device in nRF Connect for Mobile.
-
-               Observe that **LED 2** turns off.
-
-   .. group-tab:: nRF54 DKs
-
-      .. note::
-          |nrf54_buttons_leds_numbering|
-
-      .. tabs::
-
-         .. group-tab:: Android
-
-            1. Connect the device to the computer to access UART 0.
-               If you use a development kit, UART 0 is forwarded as a serial port.
-               |serial_port_number_list|
-               If you use Thingy:53, you must attach the debug board and connect an external USB to UART converter.
-            #. |connect_terminal|
-            #. Optionally, you can display debug messages.
-               See :ref:`peripheral_uart_debug` for details.
-            #. Install and start the `nRF Connect for Mobile`_ application on your Android device.
-            #. If the application does not automatically start scanning, tap the Play icon in the upper right corner.
-            #. Connect to the device using nRF Connect for Mobile.
-
-               Observe that **LED 1** is lit.
-            #. Optionally, pair or bond with the device with MITM protection.
-               This requires using the passkey value displayed in debug messages.
-
-               See :ref:`peripheral_uart_configuration_options` for details on how to enable the MITM protection.
-
-               See :ref:`peripheral_uart_debug` for details on how to access debug messages containing passkey.
-
-               To confirm pairing or bonding, press **Button 0** on the device and accept the passkey value on the smartphone.
-            #. In the application, observe that the services are shown in the connected device.
-            #. Select **Nordic UART Service** and tap the up arrow button for the **UART RX characteristic**.
-               A pop-up window with a text input field appears.
-               You can write to the UART RX and get the text displayed on the COM listener.
-
-               .. figure:: /images/bt_peripheral_uart_rx_button_android.png
-                  :scale: 50 %
-                  :alt: Screenshot of Android nRF Connect, showing UART RX characteristic up arrow button
-            #. Type "0123456789" and tap :guilabel:`SEND`.
-
-               Verify that the text "0123456789" is displayed on the COM listener.
-
-               .. figure:: /images/bt_peripheral_uart_rx_popup_android.png
-                  :scale: 50 %
-                  :alt: Screenshot of Android nRF Connect, showing UART RX characteristic write value popup window
-            #. To send data from the device to your phone or tablet, in the terminal emulator connected to the sample, enter any text, for example, "Hello", and press Enter to see it on the COM listener.
-
-               The text is sent through the development kit to your mobile device over a Bluetooth LE link.
-               It appears in the **Value** field of **UART TX characteristic**.
-
-               If the text does not appear, check if notifications are enabled for this characteristic.
-               You can toggle the notification settings with a button in the upper right corner of **UART TX Characteristic**.
-
-               .. figure:: /images/bt_peripheral_uart_tx_android.png
-                  :scale: 50 %
-                  :alt: Screenshot of Android nRF Connect, showing UART TX characteristic with notification toggle and received text
-            #. On your Android device, tap the three-dot menu next to **Disconnect** and select **Show log**.
-
-               The device displays the text in the nRF Connect for Mobile log.
-            #. Disconnect the device in nRF Connect for Mobile.
-
-               Observe that **LED 1** turns off.
-
-         .. group-tab:: iOS
-
-            1. Connect the device to the computer to access UART 0.
-               If you use a development kit, UART 0 is forwarded as a serial port.
-               |serial_port_number_list|
-               If you use Thingy:53, you must attach the debug board and connect an external USB to UART converter.
-            #. |connect_terminal|
-            #. Optionally, you can display debug messages.
-               See :ref:`peripheral_uart_debug` for details.
-            #. Install and start the `nRF Connect for Mobile`_ application on your iOS device.
-            #. If the application does not automatically start scanning, tap the Play icon in the upper right corner.
-            #. Connect to the device using nRF Connect for Mobile.
-
-               Observe that **LED 1** is lit.
-            #. Optionally, pair or bond with the device with MITM protection.
-               This requires using the passkey value displayed in debug messages.
-
-               See :ref:`peripheral_uart_configuration_options` for details on how to enable the MITM protection.
-
-               See :ref:`peripheral_uart_debug` for details on how to access debug messages containing passkey.
-
-               To confirm pairing or bonding, press **Button 0** on the device and accept the passkey value on the smartphone.
-            #. In the application, change to **Client** tab and observe that the services are shown in the connected device.
-            #. In **Nordic UART Service**, tap the up arrow button for the **UART RX characteristic**.
-               A **Write Value** pop-up window with a text input field appears.
-               You can write to the UART RX and get the text displayed on the COM listener.
-
-               .. figure:: /images/bt_peripheral_uart_rx_button_ios.png
-                  :scale: 50 %
-                  :alt: Screenshot of iOS nRF Connect, showing UART RX characteristic up arrow button
-            #. Type "0123456789", select "UTF8" input type and tap :guilabel:`Write`.
-
-               Verify that the text "0123456789" is displayed on the COM listener.
-
-               .. figure:: /images/bt_peripheral_uart_rx_popup_ios.png
-                  :scale: 50 %
-                  :alt: Screenshot of iOS nRF Connect, showing UART RX characteristic write value popup window
-            #. To send data from the device to your phone or tablet, in the terminal emulator connected to the sample, enter any text, for example, "Hello", and press Enter to see it on the COM listener.
-
-               The text is sent through the development kit to your mobile device over a Bluetooth LE link.
-               It appears in the **Value** field of **UART TX characteristic**.
-
-               If the text does not appear, check if notifications are enabled for this characteristic.
-               You can toggle the notification settings with a button in the lower right corner of **UART TX Characteristic**.
-
-               .. figure:: /images/bt_peripheral_uart_tx_ios.png
-                  :scale: 50 %
-                  :alt: Screenshot of iOS nRF Connect, showing UART TX characteristic with notification toggle and received text
-            #. On your iOS device, select the **Log** tab.
-
-               The device displays the text in the nRF Connect for Mobile log.
-            #. Disconnect the device in nRF Connect for Mobile.
-
-               Observe that **LED 1** turns off.
-
-.. _nrf52_computer_testing:
-.. _peripheral_uart_testing_ble:
-
-Testing with Bluetooth Low Energy app
--------------------------------------
-
-If you have an nRF52 Series DK with the Peripheral UART sample and either a dongle or second Nordic Semiconductor development kit that supports the `Bluetooth Low Energy app`_, you can test the sample on your computer.
-Use the `Bluetooth Low Energy app`_ in `nRF Connect for Desktop`_ for testing.
-
-To perform the test, complete the following steps:
-
-1. Install the `Bluetooth Low Energy app`_ in `nRF Connect for Desktop`_.
-#. Connect to your nRF52 Series DK.
-#. Connect the dongle or second development kit to a USB port of your computer.
-#. Open the app.
-#. Select the serial port that corresponds to the dongle or the second development kit.
-   Do not select the kit you want to test just yet.
-
-   .. note::
-      If the dongle or the second development kit has not been used with the Bluetooth Low Energy app before, you may be asked to update the J-Link firmware and connectivity firmware on the nRF SoC to continue.
-      When the nRF SoC has been updated with the correct firmware, the app finishes connecting to your device over USB.
-      When the connection is established, the device appears in the main view.
-
-#. Click :guilabel:`Start scan`.
-#. Find the development kit you want to test and click the corresponding :guilabel:`Connect` button.
-
-   The default name for the Peripheral UART sample is *Nordic_UART_Service*.
-
-#. Select the **Universal Asynchronous Receiver/Transmitter (UART)** RX characteristic value.
-#. Write ``30 31 32 33 34 35 36 37 38 39`` (the hexadecimal value for the string "0123456789") and click :guilabel:`Write`.
-
-   The data is transmitted over Bluetooth LE from the app to the DK that runs the Peripheral UART sample.
-   The terminal emulator connected to the development kit then displays ``"0123456789"``.
-
-#. In the terminal emulator, enter any text, for example ``Hello``.
-
-   The data is transmitted to the development kit that runs the Peripheral UART sample.
-   The **UART TX** characteristic displayed in the app changes to the corresponding ASCII value.
-   For example, the value for ``Hello`` is ``48 65 6C 6C 6F``.
-
-Dependencies
-************
-
-This sample uses the following |NCS| libraries:
-
-* :ref:`lib_uart_async_adapter`
-* :ref:`nus_service_readme`
-* :ref:`dk_buttons_and_leds_readme`
-
-In addition, it uses the following Zephyr libraries:
-
-* :file:`include/zephyr/types.h`
-* :file:`boards/arm/nrf*/board.h`
-* :ref:`zephyr:kernel_api`:
-
-  * :file:`include/kernel.h`
-
-* :ref:`zephyr:api_peripherals`:
-
-   * :file:`include/gpio.h`
-   * :file:`include/uart.h`
-
-* :ref:`zephyr:bluetooth_api`:
-
-  * :file:`include/bluetooth/bluetooth.h`
-  * :file:`include/bluetooth/gatt.h`
-  * :file:`include/bluetooth/hci.h`
-  * :file:`include/bluetooth/uuid.h`
-
-The sample also uses the following secure firmware component:
-
-* :ref:`Trusted Firmware-M <ug_tfm>`
+Application sources are under Apache-2.0. Files kept from the SDK sample are under the Nordic 5-Clause licence.
