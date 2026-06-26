@@ -1,0 +1,98 @@
+/* boards/an54lvp15_nrf54l15_cpuapp.overlay */
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+&gpio0 {
+    status = "okay";
+};
+
+&gpio2 {
+    status = "okay";
+};
+
+&gpiote30 {
+    status = "okay";
+};
+
+/ {
+    soc {
+        reserved-memory {
+            #address-cells = <1>;
+            #size-cells = <1>;
+            ranges;
+
+            sram_rx: memory@20018000 {
+                reg = <0x20018000 0x0800>;
+            };
+
+            sram_tx: memory@20020000 {
+                reg = <0x20020000 0x0800>;
+            };
+        };
+
+        /*
+         * SRAM region the FLPR image is copied into and runs from. main()
+         * reads this node's address and copies the embedded blob here. The
+         * FLPR (cpuflpr SRAM target) links at 0x20028000, so this must match.
+         * With the launcher off, this carve-out used to come from the
+         * nordic-flpr snippet; now it is declared here explicitly.
+         */
+        cpuflpr_sram_code_data: memory@20028000 {
+            compatible = "mmio-sram";
+            reg = <0x20028000 0x18000>;          /* 96K */
+            #address-cells = <1>;
+            #size-cells = <1>;
+            ranges = <0x0 0x20028000 0x18000>;
+        };
+    };
+
+    ipc {
+        ipc0: ipc0 {
+            compatible = "zephyr,ipc-icmsg";
+            dcache-alignment = <32>;
+            tx-region = <&sram_tx>;
+            rx-region = <&sram_rx>;
+            mboxes = <&cpuapp_vevif_rx 20>, <&cpuapp_vevif_tx 21>;
+            mbox-names = "rx", "tx";
+            status = "okay";
+        };
+    };
+
+    buttons {
+        compatible = "gpio-keys";
+
+        blinker_left: blinker_left {
+            gpios = <&gpio2 1 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+        };
+        blinker_right: blinker_right {
+            gpios = <&gpio2 2 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+        };
+        btn_center: btn_center {
+            gpios = <&gpio2 3 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+        };
+        btn_high_beam: btn_high_beam {
+            gpios = <&gpio2 4 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+        };
+        btn_upper_right: btn_upper_right {
+            gpios = <&gpio2 9 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+        };
+    };
+};
+
+/* App SRAM ends where the FLPR region begins, so the two never overlap. */
+&cpuapp_sram {
+    reg = <0x20000000 0x28000>;                  /* 160K */
+    ranges = <0x0 0x20000000 0x28000>;
+};
+
+&cpuflpr_vpr {
+    execution-memory = <&cpuflpr_sram_code_data>;
+    status = "okay";
+};
+
+&cpuapp_vevif_rx {
+    status = "okay";
+};
+
+&cpuapp_vevif_tx {
+    status = "okay";
+};

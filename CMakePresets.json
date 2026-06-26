@@ -1,0 +1,24 @@
+{
+    "version": 2,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 20
+    },
+    "configurePresets": [
+        {
+            "name": "build",
+            "displayName": "Build for bt 6.0 stack (ble) module based on nRF54l15",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build",
+            "cacheVariables": {
+                "BOARD": "an54lvp15/nrf54l15/cpuapp",
+                "CONF_FILE": "prj.conf",
+                "EXTRA_DTC_OVERLAY_FILE": "boards/an54lvp15_nrf54l15_cpuapp.overlay",
+                "SNIPPET": "nordic-flpr",
+                "DEBUG_THREAD_INFO": true,
+                "CONFIG_DEBUG_THREAD_INFO": true,
+                "BOARD_ROOT": "/home/ahmed/Workspace"
+            }
+        }
+    ]
+}
