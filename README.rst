@@ -97,7 +97,7 @@ Next is MCUboot and firmware update over Bluetooth. The single-image layout is a
 Credit
 ------
 
-Forked from Nordic's ``peripheral_uart`` Bluetooth sample. The FLPR build and launch follow `vidarbe/ncs_hello_world_with_flpr <https://github.com/vidarbe/ncs_hello_world_with_flpr>`__.
+Forked from Nordic's ``peripheral_uart`` Bluetooth sample. The FLPR build and launch follow `vidarbe/ncs_hello_world_with_flpr <https://github.com/vidarbe/ncs_hello_world_with_flpr>`__. For working with the FLPR in more depth, `ChrisKurz/nRF54L_RISC-V <https://github.com/ChrisKurz/nRF54L_RISC-V>`__ has step-by-step sessions on running and building RISC-V code on the nRF54L series.
 
 Licence
 -------
