@@ -1,13 +1,11 @@
 /*
- * Copyright (c) 2026 Nordic Semiconductor ASA
- *
- * SPDX-License-Identifier: LicenseRef-Nordic-4-Clause
+ * RRAM partition map shared by MCUboot and the application.
+ * Partition Manager is off, so the layout lives here in devicetree.
  */
-
 &cpuapp_rram {
 	reg = <0x0 DT_SIZE_K(1524)>;
 
-	/* Remove original board defined partition node to allow to allow it to be rewritten */
+	/* Drop the board default partitions so this map replaces them. */
 	/delete-node/ partitions;
 
 	partitions {

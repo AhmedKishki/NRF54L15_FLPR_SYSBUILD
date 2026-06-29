@@ -1,5 +1,6 @@
 /* boards/an54lvp15_nrf54l15_cpuapp.overlay */
 #include <zephyr/dt-bindings/gpio/gpio.h>
+#include "../memory_map.dtsi"
 
 &gpio0 {
     status = "okay";
@@ -14,6 +15,10 @@
 };
 
 / {
+	chosen {
+		zephyr,code-partition = &slot0_partition;
+	};
+
     soc {
         reserved-memory {
             #address-cells = <1>;
