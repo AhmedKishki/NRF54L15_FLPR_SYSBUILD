@@ -24,9 +24,7 @@ static K_SEM_DEFINE(s_bound, 0, 1);
 static void handle_frame(const msg_t *m)
 {
 	ARG_UNUSED(m);
-	if (m->header[2] == 0x01) {
-        queue_force_put(&q_rgb, m, K_NO_WAIT);
-    }
+    queue_force_put(&q_rgb, m, K_NO_WAIT);
 }
 
 /* the only code in IPC context: one frame copy, hand to the inbox, return */

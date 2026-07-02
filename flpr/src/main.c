@@ -1,6 +1,7 @@
 /* flpr/src/main.c  -- WS2812 bit-bang on the FLPR for the 4065 remote */
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/random/random.h>   /* sys_rand32_get */
 #include <hal/nrf_gpio.h>
 #include "comm.h"
 #include "ipc.h"          /* ipc_init */
@@ -17,6 +18,9 @@
 
 #define RGB_STACK    1024
 #define RGB_PRIO     6
+
+#define STARTUP_MS     5000u
+#define STARTUP_FRAME  30u          /* ms between frames */
 
 static const struct device *gpio0 = DEVICE_DT_GET(DT_NODELABEL(gpio0));
 
@@ -90,7 +94,7 @@ void rgb_blink_left(int on)
 {
 	if (on) {
 		rgb_set_led(3, 0xff, 0xff, 0xff);
-		rgb_set_led(4, 0x00, 0xff, 0xff);
+		rgb_set_led(4, 0x00, 0xff, 0x00);
 	} else {
 		rgb_set_led(3, 0xff, 0xff, 0xff);
 		rgb_set_led(4, 0xff, 0xff, 0xff);
@@ -100,7 +104,7 @@ void rgb_blink_left(int on)
 void rgb_blink_right(int on)
 {
 	if (on) {
-		rgb_set_led(3, 0x00, 0xff, 0xff);
+		rgb_set_led(3, 0x00, 0xff, 0x00);
 		rgb_set_led(4, 0xff, 0xff, 0xff);
 	} else {
 		rgb_set_led(3, 0xff, 0xff, 0xff);
@@ -111,8 +115,8 @@ void rgb_blink_right(int on)
 void rgb_blink_both(int on)
 {
 	if (on) {
-		rgb_set_led(3, 0x00, 0xff, 0xff);
-		rgb_set_led(4, 0x00, 0xff, 0xff);
+		rgb_set_led(3, 0x00, 0xff, 0x00);
+		rgb_set_led(4, 0x00, 0xff, 0x00);
 	} else {
 		rgb_set_led(3, 0xff, 0xff, 0xff);
 		rgb_set_led(4, 0xff, 0xff, 0xff);
@@ -122,7 +126,7 @@ void rgb_blink_both(int on)
 void rgb_high_beam(int on)
 {
 	if (on) {
-		rgb_set_led(1, 0x00, 0xff, 0xff);
+		rgb_set_led(1, 0x00, 0x00, 0xff);
 	} else {
 		rgb_set_led(1, 0xff, 0xff, 0xff);
 	}
@@ -141,18 +145,69 @@ void rgb_init(void)
 	rgb_update();
 }
 
+/* Hue 0..255 around the wheel at full saturation and value. Cheap integer HSV. */
+static void hue_to_rgb(uint8_t hue, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+	uint8_t region = hue / 43;
+	uint8_t rem = (hue - region * 43) * 6;
+	switch (region) {
+	case 0:  *r = 255;     *g = rem;     *b = 0;       break;
+	case 1:  *r = 255-rem; *g = 255;     *b = 0;       break;
+	case 2:  *r = 0;       *g = 255;     *b = rem;     break;
+	case 3:  *r = 0;       *g = 255-rem; *b = 255;     break;
+	case 4:  *r = rem;     *g = 0;       *b = 255;     break;
+	default: *r = 255;     *g = 0;       *b = 255-rem; break;
+	}
+}
+
+/* 5 second colour drift. Each LED walks one hue step per frame toward a random
+ * target and picks a fresh target on arrival. */
+void rgb_startup(void)
+{
+	uint8_t hue[RGB_LED_COUNT];
+	uint8_t target[RGB_LED_COUNT];
+
+	for (int i = 0; i < RGB_LED_COUNT; i++) {
+		hue[i]    = sys_rand32_get() & 0xff;
+		target[i] = sys_rand32_get() & 0xff;
+	}
+
+	int64_t end = k_uptime_get() + STARTUP_MS;
+	while (k_uptime_get() < end) {
+		for (int led = 0; led < RGB_LED_COUNT; led++) {
+			/* signed wrap gives the shorter way round the 256 wheel */
+			int8_t d = (int8_t)(target[led] - hue[led]);
+			if (d == 0) {
+				target[led] = sys_rand32_get() & 0xff;
+			} else {
+				hue[led] += (d > 0) ? 1 : -1;
+			}
+
+			uint8_t r, g, b;
+			hue_to_rgb(hue[led], &r, &g, &b);
+			rgb_set_led(led, r, g, b);
+		}
+		rgb_update();
+		k_msleep(STARTUP_FRAME);
+	}
+	rgb_reset_led();
+	rgb_update();
+}
+
 /* drain q_rgb, apply each frame to s_state, clock it out once */
 static void rgb_thread(void *a, void *b, void *c)
 {
 	ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
 	msg_t m;
 
+	rgb_startup();     /* 5 s colour show before we serve IPC frames */
+
 	for (;;) {
 		queue_get(&q_rgb, &m, K_FOREVER);
 		
-		switch (m.data[0]) {
-			case 0x01:
-				if (s_state[1][0] == 0xff) {
+		switch (m.header[2]) {
+			case 0xf0:
+				if (m.data[0] == 0xb0 || m.data[0] == 0xb1) {
 					rgb_high_beam(1);
 				} else {
 					rgb_high_beam(0);
